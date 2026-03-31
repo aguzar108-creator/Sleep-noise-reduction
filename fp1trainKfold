@@ -1,0 +1,371 @@
+import mne
+import numpy as np
+import xml.etree.ElementTree as ET
+import pyedflib
+import tensorflow as tf
+import matplotlib.pyplot as plt
+import filemani
+import joblib
+
+from sklearn.model_selection import GroupKFold
+from sklearn.preprocessing import StandardScaler
+
+
+# =========================
+# カスタム loss
+# =========================
+@tf.keras.saving.register_keras_serializable(package="Custom")
+class TweedieLoss(tf.keras.losses.Loss):
+    def __init__(
+        self,
+        p=1.5,
+        reduction=tf.keras.losses.Reduction.SUM_OVER_BATCH_SIZE,
+        name="tweedie_loss",
+        **kwargs
+    ):
+        super().__init__(reduction=reduction, name=name, **kwargs)
+        self.p = p
+
+    def call(self, y_true, y_pred):
+        y_pred = tf.maximum(y_pred, 1e-6)
+        y_true = tf.maximum(y_true, 1e-6)
+
+        p = self.p
+        term1 = tf.pow(y_true, 2 - p) / ((1 - p) * (2 - p))
+        term2 = y_true * tf.pow(y_pred, 1 - p) / (1 - p)
+        term3 = tf.pow(y_pred, 2 - p) / (2 - p)
+        dev = 2 * (term1 - term2 + term3)
+
+        return tf.reduce_mean(dev, axis=-1)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"p": self.p})
+        return config
+
+
+@tf.keras.saving.register_keras_serializable(package="Custom")
+class WeightedMAE(tf.keras.losses.Loss):
+    def __init__(self, name="weighted_mae"):
+        super().__init__(name=name)
+
+    def call(self, y_true, y_pred):
+        weight = 1.0 + 3.0 * (y_true / 100.0)
+        return tf.reduce_mean(weight * tf.abs(y_true - y_pred))
+
+    def get_config(self):
+        return super().get_config()
+
+
+# =========================
+# 関数
+# =========================
+def subject_normalize(X, groups):#被験者正規化
+    X_norm = np.zeros_like(X)
+
+    for g in np.unique(groups):
+        idx = groups == g
+
+        mean = X[idx].mean(axis=0)
+        std = X[idx].std(axis=0) + 1e-6
+
+        X_norm[idx] = (X[idx] - mean) / std
+
+    return X_norm
+
+def zero_crossing_count_thresh(signal, eps=1e-6):
+    s = signal.copy()
+    s[np.abs(s) < eps] = 0
+    return np.sum(np.diff(np.sign(s)) != 0)
+
+
+def compute_fft_power(x, fs):
+    """
+    x: (N, T, C)
+    return: freq, power_mean (N, F)
+    """
+    N, T, C = x.shape
+    fft_vals = np.fft.rfft(x, axis=1)
+    power = np.abs(fft_vals) ** 2
+    power_mean = power.mean(axis=2)
+    freq = np.fft.rfftfreq(T, d=1/fs)
+    return freq, power_mean
+
+
+def band_power(freq, power, band):
+    fmin, fmax = band
+    idx = (freq >= fmin) & (freq < fmax)
+    return power[:, idx].mean(axis=1)
+
+
+def make_model(input_dim=4):
+    model = tf.keras.Sequential([
+        tf.keras.layers.Input(shape=(input_dim,)),
+        tf.keras.layers.Dense(64, activation='relu'),
+        tf.keras.layers.Dense(64, activation='relu'),
+        tf.keras.layers.Dense(1)
+    ])
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-4),
+        loss=tf.keras.losses.Huber(),
+        metrics=["mae"]
+    )
+    return model
+
+# =========================
+# EDFファイル読み込み
+# =========================
+edf_file = '/home/snagi/insomno/data2/i2715_ir25243_IM290102_20220528001625.edf'
+raw_data = mne.io.read_raw_edf(edf_file, preload=True)
+fold = filemani.data1
+
+x = []
+y = []
+groups = []
+
+for fpath in fold:
+    # 被験者ID
+    subject_id = fpath[0].split("/")[-1][:5]
+    # 必要ならこちらに変更
+    # subject_id = fpath[0].split("/")[-2]
+
+    tree = ET.parse(fpath[1])
+    root = tree.getroot()
+    t_dur = root.findall('.//{http://www.respironics.com/PatientStudy.xsd}Duration')
+    Duration = int(t_dur[0].text)
+    N_epo = Duration // 30
+
+    edf = pyedflib.EdfReader(fpath[0])
+
+    Fp1 = edf.readSignal(0)
+    Fp1 = Fp1[:N_epo * 30 * 200]
+
+    Nu2 = edf.readSignal(5)
+    Nu2 = Nu2[29::30].reshape(-1, 1)
+
+    for i in range(N_epo):
+        x.append(Fp1[i * 6000:(i + 1) * 6000])
+        y.append(float(Nu2[i]))
+        groups.append(subject_id)
+
+x = np.array(x, dtype=np.float32)
+x = np.expand_dims(x, axis=-1)  # (N, 6000, 1)
+
+# 波形ごと正規化
+x = (x - np.mean(x, axis=1, keepdims=True)) / (
+    np.std(x, axis=1, keepdims=True) + 1e-6
+)
+
+# ゼロ交差
+zc = np.array([zero_crossing_count_thresh(xi.reshape(-1)) for xi in x], dtype=np.float32)
+
+# 目的変数
+y = np.array(y, dtype=np.float32)
+y = np.clip(y, 0.0, 100.0)
+y = np.log1p(y)
+
+groups = np.array(groups)
+
+# =========================
+# FFT特徴量
+# =========================
+fs = 200
+freq, power = compute_fft_power(x, fs)
+
+bands = {
+    "delta": (1, 4),
+    "theta": (4, 8),
+    "alpha": (8, 13),
+    "beta":  (13, 30),
+}
+
+features = []
+for band in bands.values():
+    bp = band_power(freq, power, band)
+    features.append(bp)
+
+X_fft = np.stack(features, axis=1)  # (N, 4)
+
+alpha = X_fft[:, 2]
+beta = X_fft[:, 3]
+theta = X_fft[:, 1]
+delta = X_fft[:, 0]
+
+total_power = X_fft.sum(axis=1)
+
+alpha_rel = alpha / (total_power + 1e-8)
+theta_rel = theta / (total_power + 1e-8)
+beta_rel  = beta  / (total_power + 1e-8)
+delta_rel = delta / (total_power + 1e-8)
+
+alpha_log = np.log(alpha_rel + 1e-8)
+theta_log = np.log(theta_rel + 1e-8)
+beta_log  = np.log(beta_rel + 1e-8)
+delta_log = np.log(delta_rel + 1e-8)
+
+ratio1_log = np.log(alpha / (theta + 1e-8) + 1e-8)   # alpha/theta
+ratio2_log = np.log(alpha / (beta  + 1e-8) + 1e-8)   # alpha/beta
+
+high = band_power(freq, power, (30, 80))
+high_log = np.log(high + 1e-8)
+
+x2 = x.reshape(len(x), -1)
+
+signal_std = x2.std(axis=1)
+signal_rms = np.sqrt(np.mean(x2**2, axis=1))
+ptp = np.ptp(x2, axis=1)
+line_length = np.sum(np.abs(np.diff(x2, axis=1)), axis=1)
+
+
+# マスク
+mask = np.log(alpha + 1e-8) >= -10
+
+zc = zc[mask]
+beta_log = beta_log[mask]
+ratio2_log = ratio2_log[mask]
+high_log = high_log[mask]
+y = y[mask]
+groups = groups[mask]
+signal_std = signal_std[mask]
+signal_rms = signal_rms[mask]
+ptp = ptp[mask]
+line_length = line_length[mask]
+
+# 今回は元の4特徴量を維持
+X = np.stack([
+    zc,beta_log,ratio2_log,high_log,signal_std,signal_rms,ptp,line_length], axis=1).astype(np.float32)
+
+X = subject_normalize(X, groups)
+# =========================
+# GroupKFold
+# =========================
+gkf = GroupKFold(n_splits=5)
+
+fold_results = []
+histories = []
+
+best_global_val = np.inf
+best_model = None
+best_scaler = None
+best_fold_id = None
+
+for fold_id, (train_idx, val_idx) in enumerate(gkf.split(X, y, groups), start=1):
+    print(f"\n===== Fold {fold_id} =====")
+
+    X_train, X_val = X[train_idx], X[val_idx]
+    y_train, y_val = y[train_idx], y[val_idx]
+    g_train, g_val = groups[train_idx], groups[val_idx]
+
+    print("train subjects:", len(np.unique(g_train)))
+    print("val subjects:", len(np.unique(g_val)))
+    print("overlap subjects:", len(set(g_train) & set(g_val)))
+
+    print("y_train mean/std:", y_train.mean(), y_train.std())
+    print("y_val   mean/std:", y_val.mean(), y_val.std())
+    print("y_train min/max:", y_train.min(), y_train.max())
+    print("y_val   min/max:", y_val.min(), y_val.max())
+
+    # baseline
+    baseline = np.mean(y_train)
+    baseline_mae = np.mean(np.abs(y_val - baseline))
+    print("val baseline MAE:", baseline_mae)
+
+    # scalerはtrainだけでfit
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X_train)
+    X_val = scaler.transform(X_val)
+
+    # モデル初期化
+    model = make_model(input_dim=X.shape[1])
+
+    callbacks = [
+        tf.keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=10,
+            restore_best_weights=True
+        ),
+        tf.keras.callbacks.ReduceLROnPlateau(
+            monitor="val_loss",
+            factor=0.5,
+            patience=5,
+            min_lr=1e-6
+        )
+    ]
+
+    history = model.fit(
+        X_train, y_train,
+        validation_data=(X_val, y_val),
+        epochs=200,
+        batch_size=64,
+        callbacks=callbacks,
+        verbose=1
+    )
+
+    best_val = np.min(history.history["val_loss"])
+    best_epoch = np.argmin(history.history["val_loss"]) + 1
+
+    fold_results.append({
+        "fold": fold_id,
+        "baseline_mae": float(baseline_mae),
+        "best_val_loss": float(best_val),
+        "best_epoch": int(best_epoch),
+        "train_subjects": int(len(np.unique(g_train))),
+        "val_subjects": int(len(np.unique(g_val)))
+    })
+
+    histories.append(history.history)
+
+    # 一番良いfoldを保存
+    if best_val < best_global_val:
+        best_global_val = best_val
+        best_model = model
+        best_scaler = scaler
+        best_fold_id = fold_id
+
+
+# =========================
+# 結果表示
+# =========================
+print("\n===== CV Summary =====")
+baseline_list = [r["baseline_mae"] for r in fold_results]
+val_list = [r["best_val_loss"] for r in fold_results]
+
+for r in fold_results:
+    print(r)
+
+print("\nBaseline MAE mean ± std:",
+      np.mean(baseline_list), "±", np.std(baseline_list))
+print("Best val_loss mean ± std:",
+      np.mean(val_list), "±", np.std(val_list))
+
+# ベストモデル保存
+joblib.dump(best_scaler, "scaler.pkl")
+best_model.save("my_model.keras")
+print(f"saved best model from fold {best_fold_id}")
+
+
+# =========================
+# 学習曲線を全部描画
+# =========================
+plt.figure(figsize=(12, 5))
+
+# loss
+plt.subplot(1, 2, 1)
+for i, hist in enumerate(histories, start=1):
+    plt.plot(hist["loss"], label=f"train fold{i}", alpha=0.7)
+    plt.plot(hist["val_loss"], label=f"val fold{i}", linestyle="--", alpha=0.7)
+plt.title("loss")
+plt.legend(fontsize=8)
+
+# mae
+plt.subplot(1, 2, 2)
+for i, hist in enumerate(histories, start=1):
+    plt.plot(hist["mae"], label=f"train fold{i}", alpha=0.7)
+    plt.plot(hist["val_mae"], label=f"val fold{i}", linestyle="--", alpha=0.7)
+plt.title("mae")
+plt.legend(fontsize=8)
+
+plt.tight_layout()
+plt.savefig("metrics_groupkfold.png")
+plt.show()

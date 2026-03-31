@@ -1,0 +1,25 @@
+# 巨大なデータフォルダ（これらが原因です）
+device_data/
+device_data2/
+device_data3/
+data2/
+data_for_att/
+AttnSleep-main/
+
+# 学習済みモデルや重み
+stage_weights_fine/
+stage_weights_fine*
+stage_weights_old/
+stage_weights_6epo/
+fp1model.pkl
+my_model.keras
+
+# 解析データ・キャッシュ
+__pycache__/
+*.pickle
+*.png
+*.eps
+*.edf
+*.rml
+*.csv
+norm*/
